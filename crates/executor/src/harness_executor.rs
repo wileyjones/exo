@@ -169,19 +169,25 @@ where
             )
             .await?;
         let prepared = self.executor.prepare_request(&request)?;
+        // Only auto-end the session if THIS send opened a fresh one. When the
+        // caller supplied an explicit session_id (a multi-turn session they
+        // own), we must not tear it down on error. This mirrors the wakeup
+        // path's "one fresh session per send, always close it" contract.
+        let began_new_session = request.session_id.is_none();
         let turn = conversation
             .begin_turn(BeginTurnRequest {
                 session_id: request.session_id,
                 input: request.input,
             })
             .await?;
+        let session_id = turn.record().session_id;
         let trace_agent_config = agent_config.clone();
         let executor = self.executor.clone();
         let run_turn = Arc::clone(&turn);
         let run_conversation = Arc::clone(&conversation);
         let run_agent = Arc::clone(&agent);
 
-        execute_prepared_turn(
+        let result = execute_prepared_turn(
             self.tracer.as_ref(),
             agent.as_ref(),
             conversation.as_ref(),
@@ -204,7 +210,23 @@ where
                 })
             },
         )
-        .await
+        .await;
+
+        // A failed turn must not leave a zombie session: without this the
+        // fresh session never receives SessionEnded and the CP treats the
+        // conversation as running/locked (QA-043).
+        if result.is_err()
+            && began_new_session
+            && let Err(close_error) = conversation.end_session(session_id).await
+        {
+            tracing::warn!(
+                %session_id,
+                error = %close_error,
+                "failed to end session after turn error"
+            );
+        }
+
+        result
     }
 
     async fn send_stream(

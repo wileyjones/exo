@@ -641,6 +641,163 @@ async fn close_session_appends_session_ended_event() {
     );
 }
 
+/// QA-043: a send that opens a fresh session (session_id: None) whose turn
+/// execution fails must still emit SessionEnded, so the CP does not treat the
+/// conversation as running/locked. The empty FakeModelClient forces the turn
+/// to fail with "no more model responses configured".
+#[tokio::test(flavor = "current_thread")]
+async fn failing_fresh_session_send_still_ends_session() {
+    let tempdir = TempDir::new().expect("tempdir should exist");
+    let exoharness: Arc<dyn ExoHarness> = Arc::new(
+        BasicExoHarness::new(local_test_config(tempdir.path().join("exoharness")))
+            .await
+            .expect("basic exoharness should initialize"),
+    );
+    // No responses queued: the model call inside the turn fails, so the turn
+    // (and therefore `send`) errors.
+    let harness = BasicHarness::new(
+        Arc::clone(&exoharness),
+        Arc::new(FakeModelClient::new(Vec::new())),
+        Arc::new(BasicToolRuntime),
+    );
+    register_test_models(harness.exoharness_handle().as_ref()).await;
+
+    let agent = harness
+        .create_agent(CreateAgentRequest {
+            slug: "demo".to_string(),
+            name: None,
+            harness: crate::AgentHarnessKind::Basic,
+            typescript: None,
+            enable_agent_tool_creation: true,
+            sandbox_image: None,
+            sandbox_provider: SandboxProvider::LocalProcess,
+            enable_networking: false,
+            model: "gpt-5.4".to_string(),
+            max_output_tokens: None,
+            max_tool_round_trips: Some(2),
+            braintrust: None,
+        })
+        .await
+        .expect("agent should be created");
+    let conversation = agent
+        .create_conversation(CreateConversationRequest::default())
+        .await
+        .expect("conversation should be created");
+
+    let result = conversation
+        .send(SendRequest {
+            input: vec![user_message("ping")],
+            session_id: None,
+        })
+        .await;
+    assert!(
+        result.is_err(),
+        "send should fail when no model response is configured"
+    );
+
+    let events = conversation
+        .exoharness_handle()
+        .get_events(Some(EventQuery {
+            cursor: None,
+            direction: Some(EventQueryDirection::Asc),
+            limit: None,
+            session_id: None,
+            turn_id: None,
+            types: None,
+        }))
+        .await
+        .expect("events should load")
+        .events;
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.data, EventData::SessionEnded)),
+        "a failed fresh-session send must still emit SessionEnded (QA-043)"
+    );
+}
+
+/// QA-043 regression guard: a failing turn on an EXPLICIT caller-owned session
+/// must NOT be auto-ended by `send`, so multi-turn session ownership is
+/// preserved. The caller opens the session, so the fix's `began_new_session`
+/// gate should leave it untouched on error.
+#[tokio::test(flavor = "current_thread")]
+async fn failing_explicit_session_send_does_not_end_session() {
+    let tempdir = TempDir::new().expect("tempdir should exist");
+    let exoharness: Arc<dyn ExoHarness> = Arc::new(
+        BasicExoHarness::new(local_test_config(tempdir.path().join("exoharness")))
+            .await
+            .expect("basic exoharness should initialize"),
+    );
+    let harness = BasicHarness::new(
+        Arc::clone(&exoharness),
+        Arc::new(FakeModelClient::new(Vec::new())),
+        Arc::new(BasicToolRuntime),
+    );
+    register_test_models(harness.exoharness_handle().as_ref()).await;
+
+    let agent = harness
+        .create_agent(CreateAgentRequest {
+            slug: "demo".to_string(),
+            name: None,
+            harness: crate::AgentHarnessKind::Basic,
+            typescript: None,
+            enable_agent_tool_creation: true,
+            sandbox_image: None,
+            sandbox_provider: SandboxProvider::LocalProcess,
+            enable_networking: false,
+            model: "gpt-5.4".to_string(),
+            max_output_tokens: None,
+            max_tool_round_trips: Some(2),
+            braintrust: None,
+        })
+        .await
+        .expect("agent should be created");
+    let conversation = agent
+        .create_conversation(CreateConversationRequest::default())
+        .await
+        .expect("conversation should be created");
+
+    // The caller owns this session, so `send` must not tear it down on error.
+    let session_id = conversation
+        .exoharness_handle()
+        .start_session()
+        .await
+        .expect("start session should succeed");
+
+    let result = conversation
+        .send(SendRequest {
+            input: vec![user_message("ping")],
+            session_id: Some(session_id),
+        })
+        .await;
+    assert!(
+        result.is_err(),
+        "send should fail when no model response is configured"
+    );
+
+    let events = conversation
+        .exoharness_handle()
+        .get_events(Some(EventQuery {
+            cursor: None,
+            direction: Some(EventQueryDirection::Asc),
+            limit: None,
+            session_id: Some(session_id),
+            turn_id: None,
+            types: None,
+        }))
+        .await
+        .expect("events should load")
+        .events;
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.data, EventData::SessionEnded)),
+        "a failing turn on a caller-owned session must not auto-emit SessionEnded"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn updating_agent_config_refreshes_executor_cache() {
     let tempdir = TempDir::new().expect("tempdir should exist");
